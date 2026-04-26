@@ -35,6 +35,7 @@ user_states: dict[int, dict] = defaultdict(dict)
 TG_TEXT_LIMIT = 4096
 TG_CALLBACK_LIMIT = 180
 notification_last_signatures: dict[int, tuple] = {}
+notification_last_sent: dict[int, float] = {}
 
 
 MAIN_TEXT = (
@@ -123,12 +124,17 @@ def _get_saved_place(user_id: int) -> dict | None:
     }
 
 
-def _set_notification(user_id: int, enabled: bool) -> None:
+def _set_notification(user_id: int, enabled: bool, interval_h: int | None = None) -> None:
     record = _get_user_record(user_id)
     notifications = record.setdefault("notifications", {})
     notifications["enabled"] = enabled
+    if interval_h is not None:
+        notifications["interval_h"] = max(1, int(interval_h))
     notifications.setdefault("interval_h", 2)
     save_user(user_id, record)
+    if not enabled:
+        notification_last_sent.pop(user_id, None)
+        notification_last_signatures.pop(user_id, None)
 
 
 def _get_notification(user_id: int) -> dict:
@@ -138,7 +144,7 @@ def _get_notification(user_id: int) -> dict:
         notifications = {"enabled": False, "interval_h": 2}
     return {
         "enabled": bool(notifications.get("enabled", False)),
-        "interval_h": int(notifications.get("interval_h", 2) or 2),
+        "interval_h": max(1, int(notifications.get("interval_h", 2) or 2)),
     }
 
 
@@ -159,6 +165,42 @@ def _back_to_menu_markup() -> types.InlineKeyboardMarkup:
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton("В меню", callback_data="menu:root"))
     return markup
+
+
+def _notification_menu_markup(settings: dict) -> types.InlineKeyboardMarkup:
+    enabled = bool(settings.get("enabled", False))
+    interval_h = max(1, int(settings.get("interval_h", 2) or 2))
+
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("Вкл" if not enabled else "Включено", callback_data="notify:on"),
+        types.InlineKeyboardButton("Выкл" if enabled else "Выключено", callback_data="notify:off"),
+    )
+    markup.add(
+        types.InlineKeyboardButton("1 ч", callback_data="notify:interval:1"),
+        types.InlineKeyboardButton("2 ч", callback_data="notify:interval:2"),
+        types.InlineKeyboardButton("4 ч", callback_data="notify:interval:4"),
+        types.InlineKeyboardButton("6 ч", callback_data="notify:interval:6"),
+    )
+    markup.add(
+        types.InlineKeyboardButton("12 ч", callback_data="notify:interval:12"),
+        types.InlineKeyboardButton("24 ч", callback_data="notify:interval:24"),
+    )
+    markup.add(types.InlineKeyboardButton("В меню", callback_data="menu:root"))
+    return markup
+
+
+def _notification_menu_text(settings: dict, place: dict | None) -> str:
+    enabled = "включены" if settings.get("enabled") else "выключены"
+    interval_h = max(1, int(settings.get("interval_h", 2) or 2))
+    location_text = _place_label(place) if place else "не выбрана"
+    return (
+        "Погодные уведомления.\n\n"
+        f"Статус: <b>{enabled}</b>\n"
+        f"Интервал: <b>{interval_h} ч</b>\n"
+        f"Локация: <b>{location_text}</b>\n\n"
+        "Бот будет проверять погоду по заданному интервалу и писать, если что-то заметно изменилось."
+    )
 
 
 def _forecast_nav_markup(days: list[dict], current_day_index: int, place_label: str) -> types.InlineKeyboardMarkup:
@@ -416,8 +458,16 @@ def _fetch_current_for_point(latitude: float, longitude: float, label: str | Non
 def _update_saved_place(user_id: int, city: str | None, latitude: float, longitude: float, label: str | None = None) -> dict:
     place = {"city": city, "latitude": latitude, "longitude": longitude, "label": label or city}
     record = _get_user_record(user_id)
+    changed = (
+        record.get("city") != city
+        or record.get("lat") != latitude
+        or record.get("lon") != longitude
+    )
     record.update({"city": city, "lat": latitude, "lon": longitude})
     save_user(user_id, record)
+    if changed:
+        notification_last_sent.pop(user_id, None)
+        notification_last_signatures.pop(user_id, None)
     return place
 
 
@@ -492,20 +542,20 @@ def _resolve_place_from_user(user_id: int) -> dict | None:
     return _get_saved_place(user_id)
 
 
-def _notify_if_needed(user_id: int, chat_id: int) -> None:
+def _build_notification_payload(user_id: int) -> tuple[dict | None, str | None, tuple | None]:
     settings = _get_notification(user_id)
     if not settings.get("enabled"):
-        return
+        return None, None, None
 
     place = _resolve_place_from_user(user_id)
     if not place or place.get("latitude") is None or place.get("longitude") is None:
-        return
+        return None, None, None
 
     latitude = place["latitude"]
     longitude = place["longitude"]
     current = get_current_weather(latitude=latitude, longitude=longitude)
     if current is None:
-        return
+        return None, None, None
 
     forecast = get_forecast_data(latitude=latitude, longitude=longitude)
     if forecast is None:
@@ -542,22 +592,50 @@ def _notify_if_needed(user_id: int, chat_id: int) -> None:
         tomorrow_desc,
     )
 
-    if notification_last_signatures.get(user_id) == signature:
+    lines = [
+        "Погодное уведомление",
+        f"Локация: {_place_label(place)}",
+        f"Сейчас: {temp:.1f}°C, {description}",
+    ]
+    if rain_expected:
+        lines.append(f"Завтра ожидаются осадки: {tomorrow_desc}")
+    else:
+        lines.append("Завтра существенных осадков не ожидается.")
+
+    return place, "\n".join(lines), signature
+
+
+def _maybe_send_notifications(user_id: int, chat_id: int | None = None, force: bool = False) -> None:
+    settings = _get_notification(user_id)
+    if not settings.get("enabled"):
         return
 
-    if user_id in notification_last_signatures:
-        lines = [
-            "Погодное уведомление",
-            f"Локация: {_place_label(place)}",
-            f"Сейчас: {temp:.1f}°C, {description}",
-        ]
-        if rain_expected:
-            lines.append(f"Завтра ожидаются осадки: {tomorrow_desc}")
-        else:
-            lines.append("Завтра существенных осадков не ожидается.")
-        _send_text(chat_id, "\n".join(lines))
+    interval_h = max(1, int(settings.get("interval_h", 2) or 2))
+    now = time.time()
+    last_sent = notification_last_sent.get(user_id)
+    if last_sent is None:
+        place, text, signature = _build_notification_payload(user_id)
+        if not place or not text or signature is None:
+            return
+        notification_last_signatures[user_id] = signature
+        notification_last_sent[user_id] = now
+        return
 
+    if not force and now - last_sent < interval_h * 3600:
+        return
+
+    place, text, signature = _build_notification_payload(user_id)
+    if not place or not text or signature is None:
+        return
+
+    if notification_last_signatures.get(user_id) == signature:
+        notification_last_sent[user_id] = now
+        return
+
+    target_chat_id = chat_id or user_id
+    _send_text(target_chat_id, text)
     notification_last_signatures[user_id] = signature
+    notification_last_sent[user_id] = now
 
 
 def _forecast_message_for_place(user_id: int, place: dict) -> tuple[str, list[dict], dict | None]:
@@ -641,15 +719,10 @@ def _handle_menu_selection(call: types.CallbackQuery) -> None:
 
     if data == "menu:notify":
         _set_state(user_id, "notify_menu")
-        keyboard = types.InlineKeyboardMarkup(row_width=2)
-        keyboard.add(
-            types.InlineKeyboardButton("Подписаться", callback_data="notify:on"),
-            types.InlineKeyboardButton("Отключить", callback_data="notify:off"),
-        )
-        keyboard.add(types.InlineKeyboardButton("Назад", callback_data="menu:root"))
+        settings = _get_notification(user_id)
+        keyboard = _notification_menu_markup(settings)
         _edit_text(
-            "Погодные уведомления проверяются каждые 2 часа.\n"
-            "Бот будет писать, если завтра ожидаются осадки или заметно изменится текущая погода.",
+            _notification_menu_text(settings, _resolve_place_from_user(user_id)),
             chat_id=chat_id,
             message_id=message_id,
             reply_markup=keyboard,
@@ -693,23 +766,43 @@ def _handle_menu_selection(call: types.CallbackQuery) -> None:
                 reply_markup=_back_to_menu_markup(),
             )
             return
-        _set_notification(user_id, True)
+        settings = _get_notification(user_id)
+        _set_notification(user_id, True, settings.get("interval_h", 2))
+        notification_last_sent.pop(user_id, None)
+        notification_last_signatures.pop(user_id, None)
         _edit_text(
-            f"Подписка включена для локации: <b>{_place_label(place)}</b>.\n"
-            "Проверка будет идти каждые 2 часа.",
+            _notification_menu_text(_get_notification(user_id), place),
             chat_id=chat_id,
             message_id=message_id,
-            reply_markup=_back_to_menu_markup(),
+            reply_markup=_notification_menu_markup(_get_notification(user_id)),
         )
         return
 
     if data == "notify:off":
-        _set_notification(user_id, False)
+        settings = _get_notification(user_id)
+        _set_notification(user_id, False, settings.get("interval_h", 2))
         _edit_text(
-            "Подписка на погодные уведомления выключена.",
+            _notification_menu_text(_get_notification(user_id), _resolve_place_from_user(user_id)),
             chat_id=chat_id,
             message_id=message_id,
-            reply_markup=_back_to_menu_markup(),
+            reply_markup=_notification_menu_markup(_get_notification(user_id)),
+        )
+        return
+
+    if data.startswith("notify:interval:"):
+        try:
+            interval_h = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            _answer_callback(call.id, "Не удалось изменить интервал.")
+            return
+        place = _resolve_place_from_user(user_id)
+        settings = _get_notification(user_id)
+        _set_notification(user_id, settings.get("enabled", False), interval_h)
+        _edit_text(
+            _notification_menu_text(_get_notification(user_id), place),
+            chat_id=chat_id,
+            message_id=message_id,
+            reply_markup=_notification_menu_markup(_get_notification(user_id)),
         )
         return
 
@@ -992,18 +1085,12 @@ def handle_callback(call: types.CallbackQuery) -> None:
 def _notification_worker() -> None:
     while True:
         for user_id in iter_user_ids():
-            settings = _get_notification(user_id)
-            if not settings.get("enabled"):
-                continue
-            place = _get_saved_place(user_id)
-            if not place:
-                continue
             chat_id = user_id
             try:
-                _notify_if_needed(user_id, chat_id)
+                _maybe_send_notifications(user_id, chat_id)
             except Exception:
                 continue
-        time.sleep(7200)
+        time.sleep(60)
 
 
 threading.Thread(target=_notification_worker, daemon=True).start()
